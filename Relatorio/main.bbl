@@ -1,0 +1,52 @@
+\begin{thebibliography}{}
+
+\bibitem[Appenzeller et~al. 2004]{appenzeller2004}
+Appenzeller, G., Keslassy, I., and McKeown, N. (2004).
+\newblock Sizing router buffers.
+\newblock In {\em Proceedings of the ACM SIGCOMM 2004 Conference}, pages
+  281--292.
+
+\bibitem[Bush and Meyer 2002]{rfc3439}
+Bush, R. and Meyer, D. (2002).
+\newblock Some internet architectural guidelines and philosophy.
+\newblock RFC 3439, Internet Engineering Task Force.
+
+\bibitem[Floyd and Jacobson 1993]{floyd1993}
+Floyd, S. and Jacobson, V. (1993).
+\newblock Random early detection gateways for congestion avoidance.
+\newblock {\em IEEE/ACM Transactions on Networking}, 1(4):397--413.
+
+\bibitem[Golestani 1994]{golestani1994}
+Golestani, S.~J. (1994).
+\newblock A self-clocked fair queueing scheme for broadband applications.
+\newblock In {\em Proceedings of IEEE INFOCOM '94}, pages 636--646.
+
+\bibitem[{ITU-T} 2003]{itu2003}
+{ITU-T} (2003).
+\newblock Recommendation {G.114}: One-way transmission time.
+\newblock International Telecommunication Union, Genebra.
+
+\bibitem[Kleinrock 1975]{kleinrock1975}
+Kleinrock, L. (1975).
+\newblock {\em Queueing Systems, Volume 1: Theory}.
+\newblock Wiley, New York.
+
+\bibitem[Kurose and Ross 2021]{kurose2021}
+Kurose, J.~F. and Ross, K.~W. (2021).
+\newblock {\em Redes de Computadores e a Internet: Uma Abordagem Top-Down}.
+\newblock Pearson, S{\~a}o Paulo.
+\newblock 8.\ ed.
+
+\bibitem[Law 2015]{law2015}
+Law, A.~M. (2015).
+\newblock {\em Simulation Modeling and Analysis}.
+\newblock McGraw-Hill, New York.
+\newblock 5.\ ed.
+
+\bibitem[{Team SimPy} 2026]{simpy}
+{Team SimPy} (2026).
+\newblock {SimPy}: Discrete event simulation for {Python}.
+\newblock \url{https://simpy.readthedocs.io}.
+\newblock Vers{\~a}o 4.1.2. Acesso em: 9 dez. 2026.
+
+\end{thebibliography}

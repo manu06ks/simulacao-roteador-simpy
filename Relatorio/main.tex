@@ -1,0 +1,635 @@
+\documentclass[12pt]{article}
+
+\usepackage{sbc-template}
+\usepackage{graphicx,url}
+\usepackage[utf8]{inputenc}
+\usepackage[brazil]{babel}
+\usepackage{amsmath}
+\usepackage{array}
+%\usepackage[latin1]{inputenc}
+
+% As figuras dos resultados ficam na pasta "resultados", ao lado da pasta "Relatorio"
+\graphicspath{{../resultados/}{./}}
+
+\sloppy
+
+\title{Modelagem e Simulação de um Roteador IP em SimPy:\\
+  Carga, Tamanho do Buffer e Melhorias na Arquitetura}
+
+% PREENCHER: nomes dos integrantes do grupo (os mesmos do T1) e e-mails
+\author{Emanuela Kemper Schmitz, Gabrieli Jorge Barbosa e Isadora da Costa Viana}
+
+\address{Departamento de Computação -- Universidade Federal de Santa Catarina (UFSC)\\
+  Araranguá -- SC -- Brasil
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+  This paper presents a discrete-event simulation model, built with SimPy, of a
+  router with three input and three output ports, based on the architecture
+  described by Kurose and Ross: input ports with longest-prefix-match lookup,
+  switching fabric, output ports with buffers, drop policy and packet
+  scheduler, and a routing processor. The model was validated against the
+  M/M/1 queue (errors below 0.3\%). Experiments with low, medium, high and
+  very high load, and with buffers from zero to infinite, each with 10
+  replications, show the trade-off between packet loss and queuing delay. A
+  modified router, with a crossbar fabric, priority scheduling and selective
+  discard for voice, reduced the voice delay under overload from 38.8~ms to
+  1.1~ms and the voice loss from 18.2\% to zero.
+\end{abstract}
+
+\begin{resumo}
+  Este trabalho apresenta um modelo de simulação a eventos discretos,
+  construído em SimPy, de um roteador com três portas de entrada e três de
+  saída, baseado na arquitetura descrita por Kurose e Ross: portas de entrada
+  com consulta pelo maior prefixo, elemento de comutação, portas de saída com
+  buffer, política de descarte e escalonador, e processador de roteamento. O
+  modelo foi validado contra a fila M/M/1 (erros abaixo de 0,3\%). Testes com
+  carga baixa, média, alta e altíssima e com buffers de zero a infinito, com
+  10 replicações cada, evidenciam o compromisso entre perda de pacotes e atraso
+  em fila. Um roteador modificado, com comutação crossbar, escalonamento por
+  prioridade e descarte seletivo para voz, reduziu o atraso da voz sob
+  sobrecarga de 38,8~ms para 1,1~ms e a perda de voz de 18,2\% para zero.
+\end{resumo}
+
+% =============================================================================
+\section{Introdução}
+
+Um roteador é um dispositivo da camada de rede responsável por encaminhar
+pacotes entre redes diferentes. Ele recebe os pacotes por suas portas de
+entrada, determina, a partir do endereço de destino de cada um, por qual porta
+de saída o pacote deve seguir e o encaminha em direção ao destino
+\cite{kurose2021}.
+
+Uma característica central desses equipamentos é a presença de buffers: enquanto
+um pacote é processado ou transmitido, outros que chegam aguardam em fila em vez
+de serem descartados. A definição do tamanho do buffer é um problema clássico. Um
+buffer grande torna o descarte improvável, mas, sob tráfego intenso, um pacote
+pode permanecer muito tempo na fila antes de ser transmitido. Para aplicações
+sensíveis ao atraso, como voz, isso é indesejável: a recomendação G.114 da ITU-T
+indica até 150~ms de atraso de ida, fim a fim, para boa qualidade de conversação
+\cite{itu2003}. Por isso a literatura propõe regras de dimensionamento que
+equilibram perda e atraso \cite{rfc3439,appenzeller2004}.
+
+A simulação é uma ferramenta adequada para estudar esse problema, pois permite
+observar o roteador em situações extremas e pouco comuns na prática, como buffer
+de tamanho zero, buffer infinito ou tráfego acima da capacidade, sem custo e com
+controle estatístico dos resultados \cite{law2015}. Este trabalho tem três
+objetivos: (i) construir um modelo de simulação de um roteador com três portas de
+entrada e três de saída que represente seus componentes e funções principais,
+conforme \cite{kurose2021}; (ii) avaliar o modelo sob diferentes cargas e
+tamanhos de buffer, com 10 replicações por cenário; e (iii) propor uma alteração
+que melhore o desempenho do roteador e confirmá-la por novos testes. O modelo
+foi implementado em Python com a biblioteca de simulação a eventos discretos
+SimPy \cite{simpy}.
+
+O restante do texto está organizado da seguinte forma: a Seção~\ref{sec:modelo}
+descreve os componentes de um roteador e o modelo construído, incluindo sua
+validação; a Seção~\ref{sec:testes} descreve o planejamento dos experimentos; a
+Seção~\ref{sec:resultados} apresenta e discute os resultados e a melhoria
+proposta; e a Seção~\ref{sec:conclusao} traz as considerações finais.
+
+% =============================================================================
+\section{Modelo do Roteador}\label{sec:modelo}
+
+\subsection{Componentes de um roteador}
+
+Segundo \cite{kurose2021}, a arquitetura genérica de um roteador tem quatro
+componentes:
+
+\begin{itemize}
+\item \textbf{Portas de entrada}: realizam a terminação da linha física, o
+  processamento da camada de enlace (desencapsulamento) e a consulta à tabela
+  de encaminhamento, que determina a porta de saída pela regra do
+  \emph{maior prefixo correspondente} (\emph{longest prefix match}, LPM). Para
+  evitar um gargalo centralizado, cada porta de entrada mantém uma cópia local
+  da tabela. Se o elemento de comutação estiver ocupado, os pacotes esperam em
+  uma fila de entrada; o pacote da frente pode bloquear os de trás mesmo que
+  estes se destinem a saídas livres, fenômeno chamado \emph{bloqueio de cabeça
+    de fila} (\emph{head-of-the-line blocking}, HOL).
+\item \textbf{Elemento de comutação}: conecta as portas de entrada às de saída.
+  Pode ser feito via memória (o pacote é copiado para a memória e lido de
+  volta, um por vez, com vazão máxima inferior à metade da largura de banda da
+  memória), via barramento (um único pacote atravessa o barramento compartilhado
+  por vez) ou via rede de interconexão do tipo \emph{crossbar}, não bloqueante,
+  que transfere em paralelo pacotes destinados a saídas diferentes.
+\item \textbf{Portas de saída}: armazenam os pacotes vindos do elemento de
+  comutação em um buffer e os transmitem no enlace de saída, realizando o
+  processamento de enlace (encapsulamento) e a terminação da linha. Quando o
+  buffer está cheio, uma \emph{política de descarte} decide qual pacote perder:
+  o que chega (\emph{drop-tail}), um pacote já na fila, para abrir espaço, ou um
+  pacote escolhido de forma preventiva por gerenciamento ativo de fila, como o
+  RED \cite{floyd1993}. Um \emph{escalonador de pacotes} escolhe o próximo
+  pacote a transmitir: FIFO, prioridade, \emph{round robin} ou enfileiramento
+  justo ponderado (WFQ).
+\item \textbf{Processador de roteamento}: executa as funções do plano de
+  controle, mantém as tabelas de roteamento e calcula a tabela de
+  encaminhamento usada pelas portas de entrada.
+\end{itemize}
+
+Sobre o dimensionamento do buffer, a regra prática histórica é
+$B = \mathrm{RTT} \cdot C$, em que RTT é o tempo médio de ida e volta (tipicamente
+250~ms) e $C$ é a capacidade do enlace \cite{rfc3439}. Para enlaces com um grande
+número $N$ de fluxos TCP, \cite{appenzeller2004} mostraram que basta
+$B = \mathrm{RTT} \cdot C / \sqrt{N}$. Buffers além do necessário aumentam o
+atraso sem aumentar a vazão \cite{kurose2021}.
+
+\subsection{Modelo de simulação}
+
+O modelo, ilustrado na Figura~\ref{fig:arquitetura}, representa os quatro
+componentes e o caminho de cada pacote, da fonte ao destino. Ele foi escrito no
+estilo de processos do SimPy: cada fonte, cada porta de entrada e cada porta de
+saída é um processo, e o elemento de comutação é um recurso
+(\texttt{simpy.Resource}) disputado pelas portas de entrada. A
+Tabela~\ref{tab:componentes} relaciona cada componente à sua implementação.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{fig_arquitetura.png}
+\caption{Arquitetura do modelo de roteador 3$\times$3}
+\label{fig:arquitetura}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption{Componentes do roteador e sua implementação no modelo SimPy}
+\label{tab:componentes}
+\footnotesize
+\begin{tabular}{|>{\raggedright\arraybackslash}p{3.0cm}|p{10.6cm}|}
+\hline
+\textbf{Componente} & \textbf{Implementação no modelo} \\ \hline
+Fontes (3) & Processos que geram pacotes com chegadas de Poisson (intervalos
+exponenciais), cada um ligado a uma porta de entrada. \\ \hline
+Porta de entrada & Processo servidor FIFO: tempo fixo de 5~$\mu$s para
+processamento de enlace e consulta; consulta LPM à cópia local da tabela de
+encaminhamento; fila de entrada com capacidade de $B_e$ pacotes. Enquanto o pacote
+da frente espera pelo elemento de comutação, os demais aguardam (bloqueio HOL). \\ \hline
+Elemento de comutação & Memória ou barramento: um recurso de capacidade 1,
+compartilhado; crossbar: um recurso por porta de saída. Tempo de travessia
+$L/R_c$ ($2L/R_c$ na memória), em que $L$ é o tamanho do pacote em bits e $R_c$ a
+velocidade da comutação. \\ \hline
+Porta de saída & Fila de saída com capacidade de $B_s$ pacotes; descarte
+\emph{drop-tail}, RED ou seletivo; escalonador FIFO, prioridade estrita, \emph{round
+  robin} ou WFQ (aproximação \emph{self-clocked fair queueing}
+\cite{golestani1994}); transmissão em $L/C$. \\ \hline
+Processador de roteamento & Gera a tabela de encaminhamento a partir da tabela de
+roteamento e instala uma cópia em cada porta de entrada. \\ \hline
+Destinos (3) & Registram os tempos de cada pacote entregue para o cálculo das
+métricas. \\ \hline
+\end{tabular}
+\end{table}
+
+O tamanho do buffer é medido em pacotes que aguardam, sem contar o pacote em
+serviço. Assim, $B = 0$ significa que um pacote que chega com a porta ocupada é
+descartado, e $B = \infty$ significa que nenhum pacote é descartado. Todas as
+opções de comutação, escalonamento e descarte são parâmetros do modelo, o que
+permite testar diferentes arquiteturas sem alterar o código.
+
+\subsection{Tráfego e tabela de encaminhamento}
+
+Cada uma das três fontes gera pacotes com taxa $\lambda$. Para representar uma
+aplicação sensível ao atraso, 20\% dos pacotes são de voz, com 200~bytes (20~ms
+de áudio G.711 mais cabeçalhos RTP, UDP e IP), e 80\% são de dados, com 64~bytes
+(50\%), 576~bytes (20\%) ou 1500~bytes (30\%). O tamanho médio resultante é
+$E[S] = 517{,}8$~bytes, e a voz corresponde a 7,7\% dos bits transmitidos. O destino de
+cada pacote é sorteado de modo uniforme entre as três redes, e o endereço IP de
+destino é sorteado dentro da faixa da rede escolhida. Como o tráfego é uniforme,
+cada porta de saída recebe, em média, $\lambda$ pacotes/s, e a carga oferecida a
+cada enlace de saída é
+\begin{equation}
+  \rho = \frac{8\,\lambda\,E[S]}{C}
+  \qquad\Longrightarrow\qquad
+  \lambda = \frac{\rho\,C}{8\,E[S]}.
+  \label{eq:rho}
+\end{equation}
+
+A tabela de encaminhamento (Tabela~\ref{tab:encaminhamento}) reproduz o exemplo de
+\cite{kurose2021}, no qual dois prefixos se sobrepõem: um endereço
+200.23.24.$x$ corresponde tanto a 200.23.24.0/24 quanto a 200.23.24.0/21, e a regra
+do maior prefixo o envia para a porta~1. Em todas as simulações, nenhum pacote
+foi encaminhado para a porta errada.
+
+\begin{table}[ht]
+\centering
+\caption{Tabela de encaminhamento e faixas de destino}
+\label{tab:encaminhamento}
+\footnotesize
+\begin{tabular}{|l|c|l|}
+\hline
+\textbf{Prefixo} & \textbf{Porta} & \textbf{Endereços sorteados para o destino} \\ \hline
+200.23.16.0/21 & 0 & 200.23.16.0 a 200.23.23.255 \\ \hline
+200.23.24.0/24 & 1 & 200.23.24.0 a 200.23.24.255 \\ \hline
+200.23.24.0/21 & 2 & 200.23.25.0 a 200.23.31.255 \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Configuração de referência}\label{sec:config}
+
+A Tabela~\ref{tab:parametros} resume a configuração de referência (roteador
+original). A velocidade do barramento foi escolhida igual à soma das capacidades
+de saída. O buffer de 64 pacotes por porta segue a regra de
+\cite{appenzeller2004}: com RTT de 250~ms e $C = 10$~Mbps, $\mathrm{RTT} \cdot C$
+equivale a 2,5~Mbit, ou cerca de 604 pacotes de 517,8~bytes; para $N = 100$
+fluxos, $\mathrm{RTT} \cdot C/\sqrt{N}$ resulta em cerca de 60 pacotes.
+
+\begin{table}[ht]
+\centering
+\caption{Configuração de referência do roteador}
+\label{tab:parametros}
+\footnotesize
+\begin{tabular}{|l|l|}
+\hline
+\textbf{Parâmetro} & \textbf{Valor} \\ \hline
+Portas & 3 entradas e 3 saídas \\ \hline
+Capacidade de cada enlace de saída ($C$) & 10~Mbps \\ \hline
+Elemento de comutação & barramento a 30~Mbps \\ \hline
+Processamento na porta de entrada (enlace + consulta) & 5~$\mu$s por pacote \\ \hline
+Buffer de cada porta de entrada e de saída & 64 pacotes \\ \hline
+Escalonador / política de descarte & FIFO / \emph{drop-tail} \\ \hline
+Chegadas / destinos & Poisson / uniformes \\ \hline
+\end{tabular}
+\end{table}
+
+\subsection{Métricas}
+
+Para cada pacote, o modelo registra o instante de chegada à porta de entrada, o
+início do processamento, o início da travessia do elemento de comutação, a chegada
+à porta de saída, o início e o fim da transmissão. Com esses tempos são
+calculados: a taxa de perda (total, por local de descarte e por classe); o atraso
+no roteador (médio, percentil 95 e por classe); o tempo de espera em cada etapa
+(fila de entrada, espera pela comutação e fila de saída); a vazão entregue; a
+utilização dos enlaces e do elemento de comutação; a ocupação média das filas
+(média ponderada no tempo); e a fração de pacotes que ainda estavam no roteador ao
+fim da simulação.
+
+\subsection{Verificação e validação}\label{sec:validacao}
+
+Na verificação, conferiu-se em todos os cenários a conservação dos pacotes
+(gerados = entregues + descartados + retidos ao final) e a ausência de erros de
+encaminhamento. Na validação, o modelo foi configurado para que cada porta de
+saída se comportasse como uma fila M/M/1: tamanhos de pacote exponenciais com
+média de 500~bytes, processamento de entrada nulo, comutação praticamente
+instantânea e buffers infinitos. Como a soma de fluxos de Poisson é um fluxo de
+Poisson, cada saída recebe chegadas de Poisson e tem tempo de serviço
+exponencial, com $\mu = C/(8 \cdot 500) = 2500$~pacotes/s. A teoria de filas
+fornece o tempo médio no sistema $W = 1/(\mu - \lambda)$ e o número médio na fila
+$L_q = \rho^2/(1 - \rho)$ \cite{kleinrock1975}. A Tabela~\ref{tab:validacao} mostra
+que os valores simulados (5 replicações de 60~s) diferem dos teóricos em menos de
+0,3\%.
+
+\begin{table}[ht]
+\centering
+\caption{Validação: modelo simulado comparado com a fila M/M/1}
+\label{tab:validacao}
+\footnotesize
+\begin{tabular}{|c|c|c|c|c|c|}
+\hline
+$\rho$ & $W$ teórico (ms) & $W$ simulado (ms) & Erro (\%) & $L_q$ teórico & $L_q$ simulado \\ \hline
+0,30 & 0,5714 & 0,5728 & 0,23  & 0,1286 & 0,1293 \\ \hline
+0,50 & 0,8000 & 0,7994 & $-$0,08 & 0,5000 & 0,4999 \\ \hline
+0,70 & 1,3333 & 1,3347 & 0,10  & 1,6333 & 1,6364 \\ \hline
+0,90 & 4,0000 & 3,9994 & $-$0,01 & 8,1000 & 8,0938 \\ \hline
+\end{tabular}
+\end{table}
+
+% =============================================================================
+\section{Realização dos Testes}\label{sec:testes}
+
+Foram realizados três experimentos:
+
+\begin{enumerate}
+\item \textbf{Carga de entrada}: roteador original com carga baixa
+  ($\rho = 0{,}30$), média ($\rho = 0{,}70$), alta ($\rho = 0{,}95$) e altíssima
+  ($\rho = 1{,}20$), com $\lambda$ calculado pela Equação~\ref{eq:rho}. Na carga
+  altíssima o tráfego oferecido (36~Mbps) supera a capacidade total de saída
+  (30~Mbps).
+\item \textbf{Tamanho do buffer}: buffers de 0, 8, 32, 64, 256 pacotes e infinito,
+  aplicados a todas as portas de entrada e de saída, sob carga alta e altíssima.
+\item \textbf{Melhoria}: comparação entre o roteador original e versões com as
+  alterações propostas na Seção~\ref{sec:melhoria}, acrescentadas uma de cada
+  vez, nas quatro cargas.
+\end{enumerate}
+
+Cada cenário foi executado com 10 replicações independentes de 10~s de tempo
+simulado. O primeiro segundo de cada replicação foi descartado como período de
+aquecimento, para eliminar o efeito do sistema começar vazio. Cada fonte usa um
+gerador de números aleatórios próprio, e a replicação $k$ usa a mesma semente em
+todos os cenários. Essa técnica de números aleatórios comuns reduz a variância das
+comparações entre cenários \cite{law2015}. Para cada métrica foi calculado o
+intervalo de confiança de 95\%:
+\begin{equation}
+  \bar{x} \pm t_{0{,}975;\,n-1}\,\frac{s}{\sqrt{n}},
+  \qquad n = 10,\quad t_{0{,}975;\,9} = 2{,}262,
+\end{equation}
+em que $\bar{x}$ e $s$ são a média e o desvio padrão das 10 replicações. Ao todo
+foram executadas 320 simulações (40, 120 e 160 nos três experimentos). O modelo
+está no arquivo \texttt{roteador\_simpy.py}, e os experimentos, no arquivo
+\texttt{experimentos.py}. Os resultados completos, com média e intervalo de
+confiança de cada métrica e os valores de cada replicação, estão nos arquivos TXT
+da pasta \texttt{resultados}.
+
+% =============================================================================
+\section{Resultados e Discussão}\label{sec:resultados}
+
+\subsection{Variação da carga}
+
+A Tabela~\ref{tab:carga} e as Figuras~\ref{fig:carga-atraso} a
+\ref{fig:carga-vazao} resumem o Experimento~1. Com carga baixa e média não há
+perdas e a vazão é igual ao tráfego oferecido. O atraso médio cresce de forma não
+linear com a carga: 0,87~ms, 2,01~ms, 10,37~ms e 39,08~ms. Esse comportamento é
+típico de sistemas de filas, cujo atraso cresce com $1/(1-\rho)$. Na carga alta
+também cresce a variabilidade entre replicações: o intervalo de confiança do
+atraso médio passa de $\pm$0,03~ms para $\pm$1,19~ms.
+
+\begin{table}[ht]
+\centering
+\caption{Experimento 1: desempenho do roteador original (média $\pm$ IC 95\%)}
+\label{tab:carga}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{|l|c|c|c|c|c|c|}
+\hline
+\textbf{Carga} & \textbf{Perda} & \textbf{Perda na} & \textbf{Atraso} &
+\textbf{Atraso} & \textbf{Vazão} & \textbf{Util. da} \\
+ & \textbf{total (\%)} & \textbf{entrada (\%)} & \textbf{médio (ms)} &
+\textbf{p95 (ms)} & \textbf{(Mbps)} & \textbf{comutação} \\ \hline
+Baixa (0,30)     & 0,00 & 0,00 & 0,87 $\pm$ 0,01 & 2,23 $\pm$ 0,02 & 9,02 $\pm$ 0,05 & 0,30 \\ \hline
+Média (0,70)     & 0,00 & 0,00 & 2,01 $\pm$ 0,03 & 5,09 $\pm$ 0,12 & 20,96 $\pm$ 0,12 & 0,70 \\ \hline
+Alta (0,95)      & 0,30 $\pm$ 0,14 & 0,02 $\pm$ 0,02 & 10,37 $\pm$ 1,19 & 25,91 $\pm$ 2,70 & 28,42 $\pm$ 0,16 & 0,95 \\ \hline
+Altíssima (1,20) & 17,99 $\pm$ 0,49 & 16,63 $\pm$ 0,45 & 39,08 $\pm$ 0,33 & 53,45 $\pm$ 0,46 & 29,66 $\pm$ 0,04 & 1,00 \\ \hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.82\textwidth]{graf_carga_atraso.png}
+\caption{Atraso médio da voz e dos dados por nível de carga}
+\label{fig:carga-atraso}
+\end{figure}
+
+A Figura~\ref{fig:carga-composicao} mostra onde o pacote espera. Na carga baixa,
+64\% do atraso é processamento e transmissão, e quase não há fila. Nas cargas
+média e alta, a fila de saída passa a dominar (54\% e 67\% do atraso), como
+esperado, pois o enlace de saída é o recurso mais lento. Na carga altíssima, porém,
+64\% do atraso ocorre na fila de entrada.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.82\textwidth]{graf_carga_composicao_atraso.png}
+\caption{Participação de cada etapa no atraso médio}
+\label{fig:carga-composicao}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.82\textwidth]{graf_carga_perda.png}
+\caption{Pacotes descartados nas portas de entrada e de saída}
+\label{fig:carga-perda}
+\end{figure}
+
+Isso acontece porque o barramento, cuja velocidade é igual à soma das
+capacidades de saída, também fica saturado (utilização de 1,00): as portas de
+entrada oferecem 36~Mbps a um barramento de 30~Mbps. As filas de entrada
+permanecem quase cheias (60,3 dos 64 pacotes, em média) e 16,6\% dos pacotes são
+descartados já na entrada (Figura~\ref{fig:carga-perda}), antes mesmo de chegar à
+fila de saída. A vazão satura em 29,66~Mbps (Figura~\ref{fig:carga-vazao}): como o
+tráfego oferecido excede a capacidade em 20\%, perdas são inevitáveis, e o que o
+roteador pode controlar é \emph{quem} perde e quanto atraso os pacotes aceitos
+sofrem. Por fim, com escalonamento FIFO a voz sofre praticamente o mesmo atraso
+que os dados (38,8~ms e 39,1~ms na carga altíssima), pois não recebe nenhum
+tratamento diferenciado.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.82\textwidth]{graf_carga_vazao.png}
+\caption{Tráfego oferecido e vazão entregue pelo roteador}
+\label{fig:carga-vazao}
+\end{figure}
+
+\subsection{Variação do tamanho do buffer}
+
+A Tabela~\ref{tab:buffer} e as Figuras~\ref{fig:buffer-perda} e
+\ref{fig:buffer-atraso} mostram o compromisso entre perda e atraso descrito na
+Introdução. Sem buffer ($B = 0$), qualquer pacote que chega com a porta ocupada é
+perdido, e a perda chega a 61,7\% mesmo com $\rho = 0{,}95$. Como o barramento
+entrega pacotes às saídas a 30~Mbps, três vezes a velocidade do enlace, as
+chegadas à porta de saída ocorrem em rajadas, e a vazão cai para 12,6~Mbps. O
+atraso é mínimo (0,72~ms), mas à custa de descartar a maior parte do tráfego.
+
+\begin{table}[ht]
+\centering
+\caption{Experimento 2: efeito do tamanho do buffer (médias de 10 replicações)}
+\label{tab:buffer}
+\footnotesize
+\begin{tabular}{|c|c|c|c|c|c|c|c|}
+\hline
+ & \multicolumn{3}{c|}{\textbf{$\rho = 0{,}95$}} & \multicolumn{4}{c|}{\textbf{$\rho = 1{,}20$}} \\ \cline{2-8}
+\textbf{B} & \textbf{Perda} & \textbf{Atraso} & \textbf{Voz p95} & \textbf{Perda} &
+\textbf{Atraso} & \textbf{Voz p95} & \textbf{Retidos} \\
+\textbf{(pacotes)} & \textbf{(\%)} & \textbf{médio (ms)} & \textbf{(ms)} & \textbf{(\%)} &
+\textbf{médio (ms)} & \textbf{(ms)} & \textbf{(\%)} \\ \hline
+0        & 61,71 & 0,72  & 0,59  & 67,96 & 0,75   & 0,61    & 0,00 \\ \hline
+8        & 11,18 & 3,30  & 6,44  & 26,82 & 4,77   & 7,81    & 0,04 \\ \hline
+32       & 1,58  & 7,81  & 17,50 & 19,44 & 19,33  & 27,27   & 0,18 \\ \hline
+64       & 0,30  & 10,37 & 25,57 & 17,99 & 39,08  & 53,10   & 0,36 \\ \hline
+256      & 0,00  & 11,72 & 31,35 & 16,74 & 146,50 & 193,71  & 1,45 \\ \hline
+$\infty$ & 0,00  & 11,72 & 31,35 & 0,00  & 974,47 & 1649,90 & 19,06 \\ \hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.82\textwidth]{graf_buffer_perda.png}
+\caption{Perda de pacotes em função do tamanho do buffer}
+\label{fig:buffer-perda}
+\end{figure}
+
+Com $\rho = 0{,}95$, aumentar o buffer reduz rapidamente a perda: 11,2\% com 8
+pacotes, 1,6\% com 32 e 0,3\% com 64, chegando a zero com 256. Em troca, o
+percentil 95 do atraso da voz sobe de 6,4~ms para 31,3~ms. Como $\rho < 1$, a fila
+permanece limitada, e os resultados com 256 pacotes e com buffer infinito são
+idênticos: a fila nunca chegou a 256 pacotes.
+
+Com $\rho = 1{,}20$, aumentar o buffer não resolve a sobrecarga. A partir de 32
+pacotes a perda fica entre 16,7\% e 19,4\%, porque o excesso de tráfego precisa ser
+descartado de qualquer forma, mas o atraso cresce na proporção do buffer. Com 256
+pacotes, o percentil 95 da voz chega a 194~ms em um único roteador, acima do
+limite de 150~ms recomendado para todo o caminho \cite{itu2003}. Com buffer
+infinito nenhum pacote é descartado, mas 19,1\% dos pacotes ainda estavam no
+roteador ao fim da simulação: a fila cresce sem limite (em média, 2651 pacotes
+em cada fila de entrada), não existe regime permanente e o atraso medido, de quase
+1~s em média, depende apenas da duração da simulação. É o problema apontado na
+Introdução: um buffer muito grande troca perda por um atraso inaceitável para a
+voz.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.82\textwidth]{graf_buffer_atraso_voz.png}
+\caption{Percentil 95 do atraso da voz em função do tamanho do buffer}
+\label{fig:buffer-atraso}
+\end{figure}
+
+Os resultados indicam que buffers da ordem de 32 a 64 pacotes, próximos ao valor
+$\mathrm{RTT} \cdot C/\sqrt{N}$ calculado na Seção~\ref{sec:config}, são um bom compromisso
+para este roteador: perda desprezível em carga alta, com o atraso da voz abaixo
+de 30~ms. Buffers maiores só acrescentam atraso quando há sobrecarga.
+
+\subsection{Proposta de melhoria e testes confirmatórios}\label{sec:melhoria}
+
+Os Experimentos 1 e 2 apontaram dois gargalos no roteador original:
+
+\begin{enumerate}
+\item \textbf{O barramento}: por ser um caminho único e compartilhado, ele satura
+  junto com as saídas e concentra perdas e atraso nas filas de entrada, com
+  bloqueio HOL.
+\item \textbf{O tratamento igual para todos os pacotes}: com FIFO e
+  \emph{drop-tail}, a voz espera atrás de pacotes de dados de 1500~bytes e é
+  descartada na mesma proporção que eles.
+\end{enumerate}
+
+Foram propostas três alterações, todas disponíveis como parâmetros do modelo:
+
+\begin{enumerate}
+\item \textbf{Comutação crossbar} no lugar do barramento, com a mesma velocidade
+  de 30~Mbps em cada ponto de cruzamento. Pacotes destinados a saídas diferentes
+  passam a atravessar a comutação em paralelo \cite{kurose2021}.
+\item \textbf{Escalonamento por prioridade estrita} nas portas de saída: os
+  pacotes de voz são sempre transmitidos antes dos de dados (sem interromper uma
+  transmissão em andamento).
+\item \textbf{Descarte seletivo}: quando o buffer de saída está cheio, um pacote
+  de voz que chega toma o lugar do pacote de dados mais recente da fila, que é
+  descartado. É a política de remover um pacote já enfileirado para abrir
+  espaço, citada por \cite{kurose2021} como alternativa ao \emph{drop-tail}.
+\end{enumerate}
+
+\begin{table}[ht]
+\centering
+\caption{Experimento 3: efeito de cada alteração (médias de 10 replicações)}
+\label{tab:melhoria}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{|l|c|c|c|c|c|c|}
+\hline
+\textbf{Variante} & \textbf{Atraso} & \textbf{Voz:} & \textbf{Voz:} &
+\textbf{Perda} & \textbf{Perda} & \textbf{Vazão} \\
+ & \textbf{médio (ms)} & \textbf{médio (ms)} & \textbf{p95 (ms)} &
+\textbf{voz (\%)} & \textbf{dados (\%)} & \textbf{(Mbps)} \\ \hline
+\multicolumn{7}{|l|}{\textit{Carga alta ($\rho = 0{,}95$)}} \\ \hline
+Original                      & 10,37 & 10,10 & 25,57 & 0,32 & 0,29 & 28,42 \\ \hline
++ Crossbar                    & 8,48  & 8,19  & 22,22 & 0,43 & 0,38 & 28,41 \\ \hline
++ Crossbar + Prioridade       & 7,91  & 0,89  & 1,73  & 0,27 & 0,23 & 28,44 \\ \hline
+Melhorado (+ Desc. seletivo) & 7,88 & 0,89 & 1,72 & 0,00 & 0,26 & 28,43 \\ \hline
+\multicolumn{7}{|l|}{\textit{Carga altíssima ($\rho = 1{,}20$)}} \\ \hline
+Original                      & 39,08 & 38,81 & 53,10 & 18,16 & 17,95 & 29,66 \\ \hline
++ Crossbar                    & 27,95 & 27,55 & 35,35 & 26,47 & 22,57 & 30,00 \\ \hline
++ Crossbar + Prioridade       & 28,24 & 1,08  & 2,13  & 26,71 & 22,89 & 30,00 \\ \hline
+Melhorado (+ Desc. seletivo) & 26,27 & 1,07 & 2,14 & 0,00 & 23,40 & 30,00 \\ \hline
+\end{tabular}
+\end{table}
+
+A Tabela~\ref{tab:melhoria} mostra o efeito de cada alteração. O \textbf{crossbar}
+eliminou as perdas na entrada e reduziu a espera na fila de entrada, na carga
+altíssima, de 24,97~ms para 0,27~ms; a utilização média do crossbar por porta de
+saída ficou em 0,40. O atraso médio caiu 18\% na carga alta e 28\% na altíssima, e a vazão
+atingiu 30,00~Mbps, toda a capacidade de saída. Sozinho, porém, o crossbar apenas
+desloca as perdas para as saídas: a voz ainda perde 26,5\% dos pacotes sob
+sobrecarga. A perda medida em número de pacotes chega a aumentar, e os pacotes
+pequenos são os mais atingidos (26,5\% para a voz contra 22,6\% para os dados),
+possivelmente porque o buffer é medido em pacotes, e não em bytes. A \textbf{prioridade} reduziu o atraso médio da voz para cerca de
+1~ms em todas as cargas, com percentil 95 abaixo de 2,2~ms, mas não alterou a
+perda de voz, porque ela apenas ordena a fila e não decide quem é descartado. O
+\textbf{descarte seletivo} completou a melhoria: a perda de voz foi a zero em
+todas as cargas, sem alterar o atraso da voz.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{graf_melhoria_voz.png}
+\caption{Atraso médio e perda do tráfego de voz no roteador original e no
+  melhorado}
+\label{fig:melhoria-voz}
+\end{figure}
+
+As Figuras~\ref{fig:melhoria-voz} e \ref{fig:melhoria-dados} comparam o roteador
+original com o melhorado nas quatro cargas. Para a voz, o ganho é grande e
+consistente: na carga altíssima, o atraso médio caiu de 38,8~ms para 1,1~ms, o
+percentil 95, de 53,1~ms para 2,1~ms, e a perda, de 18,2\% para zero. Nas cargas
+baixa e média, em que o original já não perdia pacotes, o atraso da voz caiu de
+0,55~ms para 0,45~ms e de 1,73~ms para 0,72~ms.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{graf_melhoria_dados.png}
+\caption{Atraso médio e perda do tráfego de dados no roteador original e no
+  melhorado}
+\label{fig:melhoria-dados}
+\end{figure}
+
+O custo recai sobre os dados, e apenas sob sobrecarga. Até a carga alta, todas
+as métricas dos dados ficaram iguais ou melhores; o atraso médio dos dados na
+carga alta, por exemplo, caiu de 10,4~ms para 9,6~ms. Na carga altíssima, o
+atraso dos dados também caiu (de 39,1~ms para 34,5~ms), mas a perda de pacotes de
+dados subiu de 18,0\% para 23,4\%, pois os dados passam a absorver toda a perda
+inevitável. Em volume, contudo, o roteador melhorado é mais eficiente: entrega
+30,00~Mbps contra 29,66~Mbps do original, ou seja, descarta 16,7\% dos bits
+oferecidos, o mínimo possível com 36~Mbps oferecidos a 30~Mbps de capacidade,
+contra 17,6\% do original. A perda dos dados medida em bits (cerca de 18\%) é
+menor que a medida em pacotes (23,4\%), o que confirma que os pacotes de dados
+descartados são, em média, menores que a média.
+
+Há também custos práticos. Um crossbar $N \times N$ exige $N^2$ pontos de
+cruzamento, o que encarece roteadores com muitas portas. A prioridade estrita
+poderia deixar os dados sem serviço se o tráfego de voz crescesse muito; aqui a
+voz ocupa 7,7\% dos bits, mas em uma rede real seria preciso limitar a taxa da
+classe prioritária ou usar WFQ, também implementado no modelo e que, em um teste
+exploratório com uma replicação, produziu resultados semelhantes aos da
+prioridade.
+
+% =============================================================================
+\section{Considerações Finais}\label{sec:conclusao}
+
+Foi desenvolvido em SimPy um modelo de simulação de um roteador 3$\times$3 que
+representa os componentes descritos por \cite{kurose2021}: portas de entrada com
+consulta pelo maior prefixo e fila de entrada, elemento de comutação (memória,
+barramento ou crossbar), portas de saída com buffer, política de descarte e
+escalonador, e processador de roteamento. O modelo foi verificado pela
+conservação dos pacotes e validado contra a fila M/M/1, com erros abaixo de
+0,3\%.
+
+Os testes com 10 replicações mostraram que o atraso cresce de forma não linear
+com a carga e que, sob sobrecarga, o barramento do roteador original se torna um
+gargalo que concentra perdas e atraso nas portas de entrada. A variação do buffer
+de zero a infinito evidenciou o compromisso entre perda e atraso: sem buffer,
+mais de 60\% dos pacotes são perdidos; com buffer infinito sob sobrecarga, não há
+perda, mas a fila cresce sem limite e o percentil 95 do atraso da voz passa
+de 1,6~s. Buffers de
+32 a 64 pacotes, próximos da regra $\mathrm{RTT} \cdot C/\sqrt{N}$, foram o
+melhor compromisso.
+
+A melhoria proposta, que combina comutação crossbar, prioridade para a voz e
+descarte seletivo, foi confirmada pelos testes: a voz passou a ter atraso abaixo
+de 2,2~ms (percentil 95) e nenhuma perda em todas as cargas, e o roteador passou
+a entregar toda a capacidade dos enlaces de saída. O custo é uma perda maior de
+pacotes de dados quando há sobrecarga.
+
+Como limitações, o tráfego é gerado por fontes de Poisson, sem o controle de
+congestionamento do TCP, o que impede avaliar plenamente o RED e a regra de
+dimensionamento para fluxos TCP; o tempo de consulta à tabela é fixo; e os
+buffers são medidos em pacotes. Trabalhos futuros podem incluir fontes com
+comportamento TCP, buffers medidos em bytes e um número maior de portas.
+
+\section*{Declaração de uso de inteligência artificial}
+
+Este trabalho contou com o apoio do assistente de inteligência artificial Claude
+(Anthropic). A ferramenta foi utilizada para explicar os conceitos envolvidos,
+indicar a maior parte das referências bibliográficas, gerar imagens e redigir uma versão inicial
+deste texto. O grupo configurou o ambiente, fez as implementações, executou as simulações, conferiu os
+resultados e revisou o texto final, sendo responsável por todo o conteúdo
+apresentado.
+
+\bibliographystyle{sbc}
+\bibliography{referencias}
+
+\end{document}
